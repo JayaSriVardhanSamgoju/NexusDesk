@@ -1,0 +1,143 @@
+name: nexusdesk-ai
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: nexusdesk-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nexusdesk}
+      POSTGRES_USER: ${POSTGRES_USER:-nexusdesk_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      MCP_DB_USER: ${MCP_DB_USER:-mcp_readonly}
+      MCP_DB_PASSWORD: ${MCP_DB_PASSWORD:-}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5434}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - ./database/seed.sql:/docker-entrypoint-initdb.d/02_seed.sql:ro
+      - ./database/03_readonly_role.sh:/docker-entrypoint-initdb.d/03_readonly_role.sh:ro
+      - ./database/04_support_tickets.sql:/docker-entrypoint-initdb.d/04_support_tickets.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nexusdesk_user} -d ${POSTGRES_DB:-nexusdesk}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - nexusdesk-net
+
+  mcp-server:
+    build:
+      context: ./mcp_server
+      dockerfile: Dockerfile
+    container_name: nexusdesk-mcp-server
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${MCP_DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-nexusdesk_user}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-nexusdesk}}
+      MCP_TRANSPORT: streamable-http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: 8001
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-127.0.0.1:*,localhost:*,mcp-server:*,0.0.0.0:*}
+      DB_CONNECT_TIMEOUT: 5
+    ports:
+      - "127.0.0.1:${MCP_PORT:-8001}:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - nexusdesk-net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: nexusdesk-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mcp-server:
+        condition: service_healthy
+    environment:
+      APP_NAME: ${APP_NAME:-NexusDesk AI}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      API_PREFIX: ${API_PREFIX:-/api/v1}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-20b}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-nexusdesk_user}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-nexusdesk}
+      MCP_SERVER_URL: http://mcp-server:8001/mcp
+      MCP_TIMEOUT_SECONDS: ${MCP_TIMEOUT_SECONDS:-10}
+      CHROMA_PERSIST_DIRECTORY: ${CHROMA_PERSIST_DIRECTORY:-/data/chroma}
+      HF_HOME: /data/hf_cache
+      CHROMA_COLLECTION_NAME: ${CHROMA_COLLECTION_NAME:-nexusdesk_hr_it_policies}
+      POLICIES_DIRECTORY: /data/policies
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}
+      RAG_RELEVANCE_THRESHOLD: ${RAG_RELEVANCE_THRESHOLD:-0.35}
+      RAG_CHUNK_SIZE_TOKENS: ${RAG_CHUNK_SIZE_TOKENS:-500}
+      RAG_CHUNK_OVERLAP_TOKENS: ${RAG_CHUNK_OVERLAP_TOKENS:-75}
+      RAG_SEARCH_MODE: ${RAG_SEARCH_MODE:-hybrid}
+      RAG_SEMANTIC_WEIGHT: ${RAG_SEMANTIC_WEIGHT:-0.6}
+      RAG_KEYWORD_WEIGHT: ${RAG_KEYWORD_WEIGHT:-0.4}
+      RAG_RRF_K: ${RAG_RRF_K:-60}
+      RAG_MIN_BM25_SCORE: ${RAG_MIN_BM25_SCORE:-2.5}
+      GUARDRAIL_MAX_QUESTION_LENGTH: ${GUARDRAIL_MAX_QUESTION_LENGTH:-1000}
+      GUARDRAIL_INJECTION_DETECTION_ENABLED: ${GUARDRAIL_INJECTION_DETECTION_ENABLED:-true}
+      GUARDRAIL_PII_REDACTION_ENABLED: ${GUARDRAIL_PII_REDACTION_ENABLED:-true}
+      GUARDRAIL_SCOPE_ENFORCEMENT_ENABLED: ${GUARDRAIL_SCOPE_ENFORCEMENT_ENABLED:-true}
+      SECURITY_LOG_LEVEL: ${SECURITY_LOG_LEVEL:-INFO}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      WATCHFILES_FORCE_POLLING: "true"
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - ./backend/app:/app/app
+      - ./data/policies:/data/policies:ro
+      - chroma_data:/data/chroma
+      - hf_cache:/data/hf_cache
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - nexusdesk-net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: nexusdesk-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      VITE_API_BASE_URL: http://localhost:${BACKEND_PORT:-8000}
+      CHOKIDAR_USEPOLLING: "true"
+    ports:
+      - "${FRONTEND_PORT:-5173}:5173"
+    volumes:
+      - ./frontend:/app
+      - frontend_node_modules:/app/node_modules
+    networks:
+      - nexusdesk-net
+
+volumes:
+  postgres_data:
+  chroma_data:
+  hf_cache:
+  frontend_node_modules:
+
+networks:
+  nexusdesk-net:
+    driver: bridge
